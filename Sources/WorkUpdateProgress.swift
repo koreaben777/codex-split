@@ -8,11 +8,22 @@ struct WorkUpdateProgress: Equatable {
     let text: String
     let finished: Bool
     static func describe(phase: String?, reviewWritten: Bool, launcherRunning: Bool, runnerAlive: Bool,
-                         lastCheck: String?, error: String?) -> Self {
+                         lastCheck: String?, error: String?, autoOpen: String? = nil) -> Self {
         let kept = " 기존 런처와 업무 기록은 그대로입니다."
         switch phase {
         case "installed":
-            return Self(step: 5, text: "완료: 업무 런처를 교체했습니다. 런처를 열어 새 구간을 시작하세요.", finished: true)
+            switch autoOpen {
+            case "pending" where runnerAlive:
+                return Self(step: 5, text: "런처 교체 완료. 업무 창 자동 열기 요청을 준비 중입니다.", finished: false)
+            case "pending":
+                return Self(step: 5, text: "런처 교체 완료. 자동 열기 요청 결과를 확인하지 못했습니다. 업무 창을 확인한 뒤 필요하면 런처를 직접 여세요.", finished: true)
+            case "requested":
+                return Self(step: 5, text: "런처 교체 완료. 업무 창 자동 열기를 요청했으며, 새 런처가 조건을 확인합니다.", finished: true)
+            case "failed":
+                return Self(step: 5, text: "런처 교체 완료. 자동 열기 요청을 확인하지 못했습니다. 업무 창을 확인한 뒤 필요하면 런처를 직접 여세요.", finished: true)
+            default:
+                return Self(step: 5, text: "완료: 업무 런처를 교체했습니다. 런처를 열어 새 구간을 시작하세요.", finished: true)
+            }
         case "recovery-required":
             return Self(step: 5, text: "교체 도중 중단되어 복구가 필요합니다. 실행 기록과 교체 영수증을 확인하세요. 업무 기록은 보존됩니다.", finished: true)
         case "unchanged":

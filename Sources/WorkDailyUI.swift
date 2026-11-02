@@ -14,7 +14,7 @@ private final class WorkDailyContext {
     // The segment belongs to another launcher or official target. Only beginUpdate may continue.
     let updateRequired: Bool
     private static func launcher() throws -> (path: String, hash: String) {
-        guard Thread.isMainThread, CommandLine.arguments.count == 1,
+        guard Thread.isMainThread, (CommandLine.arguments.count == 1 || WorkUpdateAutoOpen.nonce(arguments: CommandLine.arguments) != nil),
               Bundle.main.bundleIdentifier == "local.codexsplit.work", WorkUpdateGuide.ownBundleIntact,
               let executable = Bundle.main.executableURL else { throw Failure.identityMismatch }
         let bundle = Bundle.main.bundleURL.path
@@ -71,6 +71,7 @@ private final class WorkDailyContext {
 
 private final class WorkDailyDelegate: NSObject, NSApplicationDelegate {
     private let owner = UUID()
+    private let updateNonce = WorkUpdateAutoOpen.nonce(arguments: CommandLine.arguments)
     private var context: WorkDailyContext?
     private var adapter: AppInitialTrialObjectAdapter<NSRunningApplication>?
     private var attemptID: UUID?
@@ -142,7 +143,9 @@ private final class WorkDailyDelegate: NSObject, NSApplicationDelegate {
         defer { submitting = false }
         failureStage = .finalVerification
         var updatePending = false
+        var openingAttempted = false
         do {
+            guard CommandLine.arguments.count == 1 || updateNonce != nil else { throw Failure.approvalRequired }
             if let context, let adapter, let generation, let attemptID, descriptor >= 0, !ended {
                 failureStage = .duplicateActivation
                 try requireCurrent(context, adapter: adapter, generation: generation, id: attemptID)
@@ -153,19 +156,26 @@ private final class WorkDailyDelegate: NSObject, NSApplicationDelegate {
                 }
                 return
             }
-            guard try closeUnobservedVisit() else { NSApplication.shared.terminate(nil); return }
+            if updateNonce != nil {
+                let (coordinator, _) = try WorkDailyContext.records()
+                guard launcherAlone(), try !coordinator.read().pending else { throw Failure.approvalRequired }
+            } else {
+                guard try closeUnobservedVisit() else { NSApplication.shared.terminate(nil); return }
+            }
             let context = try WorkDailyContext()
             self.context = context
+            if updateNonce != nil { try requireAutomaticIdle(context) }
             var state = try context.coordinator.read()
             guard !state.pending else {
                 message("업무 실행 중이거나 이전 실행의 종료를 확인하지 못했습니다. 새 앱을 열지 않습니다. 기존 업무 창을 사용하고, 관측이 끊겼다면 기록을 보존한 채 확인을 요청하세요.")
                 NSApplication.shared.terminate(nil); return
             }
-            var openConsentedAt: Date?
+            var openDeadline: Date?
+            if updateNonce != nil && !context.updateRequired { throw Failure.approvalRequired }
             if context.updateRequired {
                 updatePending = true
-                guard let opens = try beginUpdate(context) else { NSApplication.shared.terminate(nil); return }
-                openConsentedAt = opens
+                guard let opens = try beginUpdate(context, autoNonce: updateNonce) else { NSApplication.shared.terminate(nil); return }
+                openDeadline = opens
                 updatePending = false
                 state = try context.coordinator.read()
             }
@@ -183,9 +193,10 @@ private final class WorkDailyDelegate: NSObject, NSApplicationDelegate {
                 state = try context.coordinator.read()
             }
             let scope: WorkDailyScope = state.grant == nil ? .acceptance : .normal
+            if updateNonce != nil && scope != .normal { throw Failure.approvalRequired }
             let plan = AppInitialTrialPlan.workSetup(requestedAt: Date())
             guard WorkDailyState.sameTarget(context.plan, plan) else { throw Failure.identityMismatch }
-            if scope == .acceptance && carryOver && openConsentedAt == nil {
+            if scope == .acceptance && carryOver && openDeadline == nil {
                 guard consent("업데이트 뒤 확인 실행입니다. 업무 창을 열어 평소처럼 사용하다가 메뉴 막대 `업무 확인`에서 계정·개인 앱·프로젝트를 한 번 확인하고, 그 창을 Cmd-Q로 닫아 정상 종료가 관측되면 일상 사용 허용이 이어집니다. 확인 결과가 다르면 실행을 막고 기록을 보존합니다. 앱 초기화는 업무 데이터 갱신·네트워크·공유 OS 인증 저장소 접근과 개인 앱 영향을 일으킬 수 있으며, 완전한 인증 분리는 보장하지 않습니다.", action: "업무 창 열기") else {
                     NSApplication.shared.terminate(nil); return
                 }
@@ -194,16 +205,23 @@ private final class WorkDailyDelegate: NSObject, NSApplicationDelegate {
                 guard accepted else { NSApplication.shared.terminate(nil); return }
             }
             if scope == .acceptance { configureMenu(carryOver: carryOver) }
-            // The merged consent stays bound to the click: the checks in between never extend it.
-            if let at = openConsentedAt, Date().timeIntervalSince(at) >= 120 { throw Failure.approvalStale }
+            // A redeemed automatic consent keeps its original deadline through the final open check.
+            if let deadline = openDeadline, Date() >= deadline { throw Failure.approvalStale }
             let consentAt = Date()
+            openingAttempted = true
             let submitted = try context.coordinator.submit(plan: plan, scope: scope, accepted: true, consentAt: consentAt,
                 toolFingerprint: context.toolFingerprint, directories: context.directories, owner: owner,
-                bootSession: context.bootSession, inspect: { try context.verify() }, open: { permit in
+                bootSession: context.bootSession, inspect: {
+                    if let deadline = openDeadline, Date() >= deadline { throw Failure.approvalStale }
+                    if self.updateNonce != nil { try self.requireAutomaticIdle(context) }
+                    try context.verify()
+                }, open: { permit in
                     self.attemptID = permit.attemptID
                     var stage: WorkDailyFailureStage = .workspaceVerification
                     do {
                         let bound = try ProductionInitialTrial.openVerifiedGUI(permit, onStage: { stage = $0 }, finalCheck: {
+                            if let deadline = openDeadline, Date() >= deadline { throw Failure.approvalStale }
+                            if self.updateNonce != nil { try self.requireAutomaticIdle(context) }
                             try context.lease.validate(requireEmpty: false)
                             guard fileDigest(context.toolPath) == context.toolFingerprint,
                                   try WorkDirectory.snapshot(plan.root) == context.directories else { throw Failure.identityMismatch }
@@ -228,12 +246,24 @@ private final class WorkDailyDelegate: NSObject, NSApplicationDelegate {
                 })
             attemptID = submitted.attemptID; generation = submitted.generation
             failureStage = .initialHeartbeat
-            try context.coordinator.transaction { try $0.heartbeat(submitted.attemptID, owner: owner, bootSession: context.bootSession, now: Date()) }
-            lastHeartbeat = Date()
-            beginPolling()
+            try WorkUpdateAutomation.afterHeartbeat({
+                let updated = try context.coordinator.transaction { state in
+                    try state.heartbeat(submitted.attemptID, owner: owner, bootSession: context.bootSession, now: Date())
+                    return state.update?.replacement != nil
+                }
+                lastHeartbeat = Date()
+                beginPolling()
+                return updated
+            }, cleanup: {
+                try WorkUpdateAutomation.pruneBackups(attempt: submitted.attemptID, owner: owner, boot: context.bootSession)
+            })
         } catch {
             let diagnostic = failureDiagnostic(error, fallback: failureStage)
             markLost(diagnostic: diagnostic)
+            if CommandLine.arguments.count != 1 && !openingAttempted {
+                message("업데이트 후 자동 실행 조건을 확인하지 못해 업무 창을 열지 않았습니다. 설치와 기록을 확인한 뒤 런처를 직접 열어 주세요.\n오류 코드: \(diagnostic.reason.rawValue)")
+                closeObservation(); NSApplication.shared.terminate(nil); return
+            }
             if context == nil && diagnostic.reason == .identityMismatch {
                 let update = WorkUpdateInspector.production().inspect()
                 if update.status == .reviewRequired {
@@ -254,13 +284,26 @@ private final class WorkDailyDelegate: NSObject, NSApplicationDelegate {
             else { closeObservation(); NSApplication.shared.terminate(nil) }
         }
     }
+    private func launcherAlone() -> Bool {
+        NSRunningApplication.runningApplications(withBundleIdentifier: "local.codexsplit.work")
+            .allSatisfy { $0.processIdentifier == getpid() }
+    }
+    private func requireAutomaticIdle(_ context: WorkDailyContext) throws {
+        guard launcherAlone() else { throw Failure.processUnknown }
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex").filter { !$0.isTerminated }
+        guard apps.allSatisfy({ $0.bundleURL?.path == context.plan.bundlePath && $0.executableURL?.path == context.plan.executablePath }) else {
+            throw Failure.processUnknown
+        }
+        try WorkProfileActivity.requireIdle(root: context.plan.root, executable: context.plan.executablePath,
+                                            additional: apps.map(\.processIdentifier))
+    }
     // False: a visit is still unresolved (message shown) or the user declined to close it.
     private func closeUnobservedVisit() throws -> Bool {
         let (coordinator, bootSession) = try WorkDailyContext.records()
         let state = try coordinator.read()
         guard state.pending else { return true }
         // Another launcher instance may still be about to record the exit itself.
-        let alone = NSRunningApplication.runningApplications(withBundleIdentifier: "local.codexsplit.work").allSatisfy { $0.processIdentifier == getpid() }
+        let alone = launcherAlone()
         guard !state.attempts.contains(where: \.rejectedReport) else {
             message("확인 결과가 수용 조건과 달랐던 업무 실행 기록이 있어 새 앱을 열지 않습니다. 재시동으로도 정리되지 않습니다. 기록을 보존한 채 확인을 요청하세요.")
             return false
@@ -279,10 +322,10 @@ private final class WorkDailyDelegate: NSObject, NSApplicationDelegate {
     // Only a signed, identifier-verified change reaches here; the script re-verifies everything itself.
     private func offerAutomaticUpdate(_ update: WorkUpdateReport) {
         if WorkUpdateAutomation.running() {
-            message("업데이트 자동 대응이 이미 진행 중입니다. 완료 알림을 받은 뒤 런처를 다시 여세요. 업무 기록은 그대로입니다.")
+            message("업데이트 자동 대응이 이미 진행 중입니다. 완료 알림과 업무 창을 확인하고, 자동 실행되지 않았다면 런처를 직접 여세요. 업무 기록은 그대로입니다.")
             return
         }
-        guard consent(update.summary + "\n\n자동 대응: 서명·pin 재확인, 업무 저장소 분리 표식 정적 점검, 격리 후보 빌드와 전체 시험 뒤 이 런처가 닫혀 있으면 백업을 남기고 런처를 교체합니다. 공식 변경 내역은 사람이 검토하지 않습니다. 교체 뒤 런처를 다시 열면 새 구간이 시작됩니다. 지금 일상 사용 허용이 있고 업무 폴더가 그대로면 새 구간 동의 후 바로 일상 사용을 이어갑니다. 확인용 실행·프로젝트 확인·종료 대기는 필요하지 않습니다. 폴더 재연결 시에는 확인 1회, 기존 허용이 없으면 수용 시험 두 번과 일상 허용이 필요합니다. 교체가 끝날 때까지 업무 앱은 열지 않습니다. 교체 전에 실패하면 기존 런처를 유지합니다. 교체 도중 중단되면 백업과 영수증으로 상태를 확인하고 복구해야 합니다. 업무 기록은 보존됩니다.", action: "자동 대응 시작") else { return }
+        guard consent(update.summary + "\n\n자동 대응: 서명·pin 재확인, 업무 저장소 분리 표식 정적 점검, 격리 후보 빌드와 전체 시험 뒤 이 런처가 닫혀 있으면 백업을 남기고 런처를 교체합니다. 공식 변경 내역은 사람이 검토하지 않습니다. 교체와 검증이 성공하고 직전 일상 사용 허용과 동일한 업무 폴더가 확인되면 새 구간을 시작하고 업무 창을 자동으로 엽니다. 이 동의는 이번 업데이트의 새 구간과 업무 창 열기까지 포함합니다. 앱 초기화는 업무 데이터 갱신·네트워크·공유 OS 인증 저장소 접근과 개인 앱 영향을 일으킬 수 있으며 완전한 인증 분리는 보장하지 않습니다. 폴더 재연결, 기존 허용 부재, 실행 중인 업무 창 또는 검증 실패 시 자동으로 열지 않습니다. 폴더 재연결 시에는 확인 1회, 기존 허용이 없으면 수용 시험 두 번과 일상 허용이 필요합니다. 교체가 끝날 때까지 업무 앱은 열지 않습니다. 교체 전에 실패하면 기존 런처를 유지합니다. 교체 도중 중단되면 백업과 영수증으로 상태를 확인하고 복구해야 합니다. 업무 기록은 보존됩니다.", action: "자동 대응 및 조건부 업무 창 열기") else { return }
         do {
             try WorkUpdateAutomation.start(consentedAt: Date())
             message("자동 대응을 시작했습니다. 진행 상황은 '업데이트 자동 대응' 창에서 볼 수 있고, 완료나 중단은 알림으로도 알려 드립니다. 이 런처는 닫힙니다.")
@@ -290,10 +333,8 @@ private final class WorkDailyDelegate: NSObject, NSApplicationDelegate {
             message("자동 대응을 시작하지 못했습니다. 업무 기록과 런처는 그대로입니다.\n" + WorkUpdateGuide.blockedLaunch)
         }
     }
-    // A verified replacement plus consent directly carries daily use over when directories are unchanged.
-    // nil: declined. Inner value: the click time when the predecessor held a grant and the consent also covers
-    // opening the first work window.
-    private func beginUpdate(_ context: WorkDailyContext) throws -> Date?? {
+    // nil: declined. Inner value: deadline for consent to open the first work window.
+    private func beginUpdate(_ context: WorkDailyContext, autoNonce: String?) throws -> Date?? {
         let located = try WorkDailyReplacementEvidence.locateInstalled(launcherSHA256: context.toolFingerprint)
         let prior = try context.coordinator.read()
         guard let segmentPlan = try prior.segment?.plan ?? context.store.read().workSetup?.plan else { throw Failure.approvalRequired }
@@ -314,17 +355,31 @@ private final class WorkDailyDelegate: NSObject, NSApplicationDelegate {
         let continuation = rebind
             ? "업무 폴더를 다시 연결하므로 이어서 여는 업무 창에서 메뉴 막대 `업무 확인`으로 계정·개인 앱·프로젝트를 확인하고, 업무를 마친 뒤 Cmd-Q로 닫아 정상 종료가 관측되면 일상 사용 허용이 이어집니다."
             : "기존 일상 사용 허용과 동일한 업무 폴더를 확인했습니다. 새 버전·런처에 일상 사용 허용을 이어서 발급하고 바로 업무 창을 엽니다. 확인용 실행·프로젝트 수동 확인·정상 종료 대기는 필요하지 않습니다."
-        let accepted = carry
-            ? consent(change + " 이전 업무 기록은 변경 없이 보존하고 새 구간을 시작합니다. " + continuation + " 앱 초기화는 업무 데이터 갱신·네트워크·공유 OS 인증 저장소 접근과 개인 앱 영향을 일으킬 수 있으며, 완전한 인증 분리는 보장하지 않습니다.", action: "새 구간 시작·업무 창 열기")
-            : consent(change + " 이전 업무 기록은 변경 없이 보존하고 이 런처·버전은 성공 0회에서 다시 시작합니다. 업무 창 열기·계정/개인 앱/프로젝트 확인·정상 종료 수용 시험 두 번과 별도의 일상 사용 허용이 다시 필요합니다. 이전 성공이나 허용은 이어지지 않습니다. 이 동의만으로 앱을 열지는 않습니다.", action: "새 수용 구간 시작")
-        guard accepted else { return nil }
-        let clickedAt = Date()
+        let deadline: Date
+        if let autoNonce {
+            guard let reviewID = located.reviewID else { throw Failure.approvalRequired }
+            deadline = try WorkUpdateAutoOpen.consume(nonce: autoNonce, evidence: located.evidence, reviewID: reviewID,
+                                                      launcherSHA256: context.toolFingerprint, now: Date())
+            guard WorkUpdateAutoOpen.eligible(prior: prior, directories: context.directories,
+                                              automatic: located.automatic, launcherAlone: launcherAlone()) else { throw Failure.approvalRequired }
+        } else {
+            let accepted = carry
+                ? consent(change + " 이전 업무 기록은 변경 없이 보존하고 새 구간을 시작합니다. " + continuation + " 앱 초기화는 업무 데이터 갱신·네트워크·공유 OS 인증 저장소 접근과 개인 앱 영향을 일으킬 수 있으며, 완전한 인증 분리는 보장하지 않습니다.", action: "새 구간 시작·업무 창 열기")
+                : consent(change + " 이전 업무 기록은 변경 없이 보존하고 이 런처·버전은 성공 0회에서 다시 시작합니다. 업무 창 열기·계정/개인 앱/프로젝트 확인·정상 종료 수용 시험 두 번과 별도의 일상 사용 허용이 다시 필요합니다. 이전 성공이나 허용은 이어지지 않습니다. 이 동의만으로 앱을 열지는 않습니다.", action: "새 수용 구간 시작")
+            guard accepted else { return nil }
+            deadline = Date().addingTimeInterval(120)
+        }
         try context.verify()
+        guard Date() < deadline else { throw Failure.approvalStale }
         let transition = try context.coordinator.beginUpdate(plan: plan, accepted: true, consentAt: Date(), toolFingerprint: context.toolFingerprint,
             directories: context.directories, reviewID: located.reviewID, replacement: located.evidence,
             replacedToolFingerprint: located.replacedLauncherSHA256,
-            directoryRebindAccepted: rebind, bootSession: context.bootSession, inspect: { try context.verify() })
-        return .some(carry && transition.carryOver == true ? clickedAt : nil)
+            directoryRebindAccepted: rebind, bootSession: context.bootSession, requireDirectCarryOver: autoNonce != nil, inspect: {
+                guard Date() < deadline else { throw Failure.approvalStale }
+                if autoNonce != nil { try self.requireAutomaticIdle(context) }
+                try context.verify()
+            })
+        return .some(carry && transition.carryOver == true ? deadline : nil)
     }
     private func requireCurrent(_ context: WorkDailyContext, adapter: AppInitialTrialObjectAdapter<NSRunningApplication>,
                                 generation: WorkProcess, id: UUID, frontmost: Bool = false) throws {

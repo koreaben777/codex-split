@@ -15,7 +15,8 @@ func readProgress() -> WorkUpdateProgress {
     let lastCheck = log.split(separator: "\n").last { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map { String($0.prefix(120)) }
     let launcher = !NSRunningApplication.runningApplications(withBundleIdentifier: "local.codexsplit.work").filter { !$0.isTerminated }.isEmpty
     return .describe(phase: result?["phase"] as? String, reviewWritten: FileManager.default.fileExists(atPath: run + "/REVIEW.json"),
-                     launcherRunning: launcher, runnerAlive: alive, lastCheck: lastCheck, error: result?["errorMessage"] as? String)
+                     launcherRunning: launcher, runnerAlive: alive, lastCheck: lastCheck, error: result?["errorMessage"] as? String,
+                     autoOpen: result?["autoOpen"] as? String)
 }
 
 final class ProgressWindow: NSObject, NSApplicationDelegate {

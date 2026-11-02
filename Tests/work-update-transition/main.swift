@@ -2,6 +2,20 @@ import Foundation
 import Darwin
 
 // Synthetic fixture only: no official app, installed launcher or work profile is read.
+// Cross-language fixture: consume the token produced by the Python updater, without launching any app.
+if CommandLine.arguments.count == 7 && CommandLine.arguments[1] == "--consume-auto-fixture" {
+    do {
+        let args = CommandLine.arguments
+        let receiptData = try Data(contentsOf: URL(fileURLWithPath: args[2]))
+        let receipt = try JSONSerialization.jsonObject(with: receiptData) as! [String: Any]
+        let evidence = WorkDailyReplacementEvidence(receiptPath: args[2], receiptSHA256: dailyDataDigest(receiptData),
+            fromManifestSHA256: receipt["fromManifestSHA256"] as! String, toManifestSHA256: receipt["toManifestSHA256"] as! String)
+        _ = try WorkUpdateAutoOpen.consume(nonce: args[5], evidence: evidence, reviewID: args[3],
+                                          launcherSHA256: args[4], now: Date(timeIntervalSince1970: Double(args[6])!))
+        exit(0)
+    } catch { fputs("fixture rejected: \(error)\n", stderr); exit(1) }
+}
+
 var checks = 0
 func check(_ value: @autoclosure () throws -> Bool, _ label: String) {
     checks += 1
@@ -153,6 +167,13 @@ rejected("합성 coordinator는 실제 plan 거부") {
                               reviewID: nil, replacement: nil, inspect: {})
 }
 
+let autoWithoutGrant = target("v1", tick())
+rejected("자동 전환은 잠금 아래에서 기존 허용을 다시 확인") {
+    _ = try daily.beginUpdate(plan: autoWithoutGrant, accepted: true, consentAt: clock, toolFingerprint: toolB,
+                              directories: roots, reviewID: nil, replacement: nil, requireDirectCarryOver: true, inspect: {})
+}
+check(try Data(contentsOf: URL(fileURLWithPath: dailyPath)) == before && archives().isEmpty, "자동 전환 거부 시 기록 불변")
+
 // 1) Launcher-only replacement on the same official target.
 let first = try begin("v1", tool: toolB)
 var state = try daily.read()
@@ -185,6 +206,11 @@ for name in try fm.contentsOfDirectory(atPath: fixture) where name.hasSuffix(".j
 }
 let changedRootDaily = WorkDailyCoordinator.synthetic(store: try PrivateStore(root: changedRootDir), now: { clock })
 let changedRootPlan = target("v2", tick())
+rejected("자동 전환은 폴더 재연결을 승인할 수 없음") {
+    _ = try changedRootDaily.beginUpdate(plan: changedRootPlan, accepted: true, consentAt: clock, toolFingerprint: toolC,
+        directories: anchoredRoots, reviewID: review, replacement: nil, directoryRebindAccepted: true,
+        bootSession: newBoot, requireDirectCarryOver: true, inspect: {})
+}
 let changedRootUpdate = try changedRootDaily.beginUpdate(plan: changedRootPlan, accepted: true, consentAt: clock,
     toolFingerprint: toolC, directories: anchoredRoots, reviewID: review, replacement: nil,
     directoryRebindAccepted: true, bootSession: newBoot, inspect: {})
@@ -203,6 +229,12 @@ let normalPlan = target("v2", tick())
 _ = try normal.reserve(plan: normalPlan, scope: .normal, consentAccepted: true, toolFingerprint: toolC,
     directories: roots, owner: owner, bootSession: boot, now: clock)
 check(normal.pending, "확인·종료 0회 상태에서 바로 일상 실행 가능")
+check(WorkUpdateAutoOpen.eligible(prior: state, directories: roots, automatic: true, launcherAlone: true), "기존 허용과 동일 폴더의 자동 설치만 자동 실행")
+check(!WorkUpdateAutoOpen.eligible(prior: normal, directories: roots, automatic: true, launcherAlone: true), "미해결 실행이 있으면 자동 실행 차단")
+check(!WorkUpdateAutoOpen.eligible(prior: state, directories: anchoredRoots, automatic: true, launcherAlone: true), "폴더가 바뀌면 자동 실행 차단")
+check(!WorkUpdateAutoOpen.eligible(prior: WorkDailyState(), directories: roots, automatic: true, launcherAlone: true), "이전 일상 허용 없으면 자동 실행 차단")
+check(!WorkUpdateAutoOpen.eligible(prior: state, directories: roots, automatic: false, launcherAlone: true), "수동 설치는 자동 실행 차단")
+check(!WorkUpdateAutoOpen.eligible(prior: state, directories: roots, automatic: true, launcherAlone: false), "다른 런처가 실행 중이면 자동 실행 차단")
 rejected("실행 중에는 다음 업데이트 차단") {
     try daily.transaction { $0 = normal }
     _ = try begin("v3", tool: toolA, reviewID: review)
@@ -393,6 +425,44 @@ rejected("schemaVersion true 거부") { _ = try locate(boolVersion) }
 let automaticLauncher = toolB.replacingOccurrences(of: "b", with: "1")
 try workspace(automaticLauncher, binding: binding(automaticLauncher, review: review, mode: "automatic"))
 check(try locate(automaticLauncher).automatic && !found.automatic, "자동 대응 설치 여부를 구분")
+let autoFound = try locate(automaticLauncher)
+let autoDirectory = URL(fileURLWithPath: autoFound.evidence.receiptPath).deletingLastPathComponent().path
+let initialConsent = Date(timeIntervalSince1970: 1_790_000_000)
+func writeAutoApproval(_ nonce: String, changes: [String: Any] = [:], mode: Int = 0o600) throws {
+    var value: [String: Any] = ["schemaVersion": 1, "reviewID": review, "receiptSHA256": autoFound.evidence.receiptSHA256,
+        "launcherSHA256": automaticLauncher, "consentedAt": initialConsent.timeIntervalSince1970,
+        "issuedAt": initialConsent.addingTimeInterval(10).timeIntervalSince1970]
+    value.merge(changes) { $1 }
+    let path = autoDirectory + "/AUTO-" + nonce + ".json"
+    try JSONSerialization.data(withJSONObject: value).write(to: URL(fileURLWithPath: path))
+    try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: path)
+}
+func consumeAuto(_ nonce: String, at: Date = initialConsent.addingTimeInterval(20)) throws -> Date {
+    try WorkUpdateAutoOpen.consume(nonce: nonce, evidence: autoFound.evidence, reviewID: review,
+                                   launcherSHA256: automaticLauncher, now: at)
+}
+let validNonce = String(repeating: "a", count: 32)
+try writeAutoApproval(validNonce)
+check(try consumeAuto(validNonce) == initialConsent.addingTimeInterval(130), "동의는 영수증에 귀속되고 발급 뒤 120초간 유효")
+rejected("자동 실행 동의는 한 번만 사용") { _ = try consumeAuto(validNonce) }
+for (index, changes) in [
+    ["receiptSHA256": toolA], ["launcherSHA256": toolA], ["reviewID": "work-update-" + String(repeating: "f", count: 32)],
+    ["schemaVersion": true], ["unexpected": "x"], ["issuedAt": initialConsent.addingTimeInterval(30).timeIntervalSince1970]
+].enumerated() {
+    let nonce = String(format: "%032x", index + 1)
+    try writeAutoApproval(nonce, changes: changes)
+    rejected("다른 교체·런처·검토 또는 잘못된 동의 거부") { _ = try consumeAuto(nonce) }
+}
+let staleNonce = String(repeating: "b", count: 32)
+try writeAutoApproval(staleNonce)
+rejected("발급 120초 후에는 만료") { _ = try consumeAuto(staleNonce, at: initialConsent.addingTimeInterval(130)) }
+let oldNonce = String(repeating: "c", count: 32)
+try writeAutoApproval(oldNonce, changes: ["issuedAt": initialConsent.addingTimeInterval(1790).timeIntervalSince1970])
+rejected("처음 동의 30분 후에는 만료") { _ = try consumeAuto(oldNonce, at: initialConsent.addingTimeInterval(1800)) }
+let publicNonce = String(repeating: "d", count: 32)
+try writeAutoApproval(publicNonce, mode: 0o644)
+rejected("공개 권한 동의 거부") { _ = try consumeAuto(publicNonce) }
+rejected("잘못된 nonce 거부") { _ = try consumeAuto("../RESULT.json") }
 let toolOnlyAutomatic = toolB.replacingOccurrences(of: "b", with: "2")
 try workspace(toolOnlyAutomatic, binding: binding(toolOnlyAutomatic, mode: "automatic"))
 rejected("런처만 교체는 자동 대응 binding 불가") { _ = try locate(toolOnlyAutomatic) }

@@ -93,3 +93,42 @@ struct WorkDailyReplacementEvidence: Codable {
         return found[0]
     }
 }
+
+// A single update-specific approval; claiming it before reading makes crashes and races fail closed.
+enum WorkUpdateAutoOpen {
+    static func nonce(arguments: [String]) -> String? {
+        guard arguments.count == 3, arguments[1] == "--after-update", validNonce(arguments[2]) else { return nil }
+        return arguments[2]
+    }
+    private static func validNonce(_ value: String) -> Bool {
+        value.utf8.count == 32 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+    static func eligible(prior: WorkDailyState, directories: [String: WorkDirectory], automatic: Bool, launcherAlone: Bool) -> Bool {
+        automatic && launcherAlone && !prior.pending && prior.carriesGrant &&
+            !prior.attempts.contains(where: \.rejectedReport) && prior.segment?.directories == directories
+    }
+    // Returns the actual deadline, so checks after the transition cannot extend the original consent.
+    static func consume(nonce: String, evidence: WorkDailyReplacementEvidence, reviewID: String,
+                        launcherSHA256: String, now: Date) throws -> Date {
+        guard validNonce(nonce), WorkDailyUpdateTransition.validReviewID(reviewID), WorkDailyState.validHash(launcherSHA256),
+              try dailyReplacementReceiptDigest(evidence.receiptPath) == evidence.receiptSHA256 else { throw Failure.approvalRequired }
+        let directory = URL(fileURLWithPath: evidence.receiptPath).deletingLastPathComponent().path
+        let path = directory + "/AUTO-" + nonce + ".json"
+        let used = path + ".used"
+        guard renamex_np(path, used, UInt32(RENAME_EXCL)) == 0 else { throw Failure.approvalRequired }
+        let data = try dailyReplacementReceiptData(used)
+        guard uniqueJSONKeys(data), let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Set(object.keys) == ["schemaVersion", "reviewID", "receiptSHA256", "launcherSHA256", "consentedAt", "issuedAt"],
+              let version = object["schemaVersion"] as? NSNumber, CFGetTypeID(version) != CFBooleanGetTypeID(), version == 1,
+              object["reviewID"] as? String == reviewID, object["receiptSHA256"] as? String == evidence.receiptSHA256,
+              object["launcherSHA256"] as? String == launcherSHA256,
+              let consented = object["consentedAt"] as? NSNumber, CFGetTypeID(consented) != CFBooleanGetTypeID(),
+              let issued = object["issuedAt"] as? NSNumber, CFGetTypeID(issued) != CFBooleanGetTypeID(),
+              consented.doubleValue.isFinite, issued.doubleValue.isFinite else { throw Failure.approvalRequired }
+        let start = Date(timeIntervalSince1970: consented.doubleValue)
+        let issuedAt = Date(timeIntervalSince1970: issued.doubleValue)
+        let deadline = min(start.addingTimeInterval(1800), issuedAt.addingTimeInterval(120))
+        guard issuedAt >= start, now >= issuedAt, now < deadline else { throw Failure.approvalStale }
+        return deadline
+    }
+}

@@ -88,10 +88,20 @@ enum WorkUpdateAutomation {
         return false
     }
     static func start(consentedAt: Date) throws {
+        try run("update-work.py", arguments: ["--auto", "--auto-open", "--consented-at", String(consentedAt.timeIntervalSince1970)])
+    }
+    // Cleanup is optional; a failed worker must not change a successful launch.
+    static func afterHeartbeat(_ heartbeat: () throws -> Bool, cleanup: () throws -> Void) throws {
+        if try heartbeat() { try? cleanup() }
+    }
+    static func pruneBackups(attempt: UUID, owner: UUID, boot: String) throws {
+        try run("prune-work-backups.py", arguments: ["--attempt", attempt.uuidString, "--owner", owner.uuidString, "--boot", boot])
+    }
+    private static func run(_ script: String, arguments: [String]) throws {
         guard let sourceRoot = WorkUpdateGuide.sourceRoot else { throw Failure.capabilityUnknown }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = [sourceRoot + "/scripts/update-work.py", "--auto", "--consented-at", String(consentedAt.timeIntervalSince1970)]
+        process.arguments = [sourceRoot + "/scripts/" + script] + arguments
         process.currentDirectoryURL = URL(fileURLWithPath: sourceRoot)
         var environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
         for key in ["HOME", "USER", "LOGNAME", "LANG", "TMPDIR"] { environment[key] = ProcessInfo.processInfo.environment[key] }

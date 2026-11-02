@@ -488,7 +488,7 @@ struct WorkDailyCoordinator {
                      directories: [String: WorkDirectory], reviewID: String?,
                      replacement: WorkDailyReplacementEvidence?, replacedToolFingerprint: String? = nil,
                      directoryRebindAccepted: Bool = false, bootSession: String? = nil,
-                     inspect: () throws -> Void) throws -> WorkDailyUpdateTransition {
+                     requireDirectCarryOver: Bool = false, inspect: () throws -> Void) throws -> WorkDailyUpdateTransition {
         guard accepted else { throw Failure.approvalRequired }
         guard plan.domain == domain else { throw Failure.capabilityUnknown }
         return try store.withLock {
@@ -503,6 +503,7 @@ struct WorkDailyCoordinator {
             guard let segment = prior.segment ?? replacedToolFingerprint.map({ (setup.plan, $0, directories) }),
                   !prior.pending, !prior.attempts.contains(where: \.rejectedReport) else { throw Failure.approvalRequired }
             let rebind = segment.directories != directories
+            guard !requireDirectCarryOver || (prior.carriesGrant && !rebind) else { throw Failure.approvalRequired }
             if rebind {
                 guard directoryRebindAccepted, let bootSession,
                       prior.canRebindDirectories(to: directories, bootSession: bootSession) else { throw Failure.approvalRequired }

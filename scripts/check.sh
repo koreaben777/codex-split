@@ -38,6 +38,7 @@ sh Tests/work_update.sh
 python3 Tests/work_update_automation.py
 sh Tests/work_update_transition.sh
 python3 Tests/launcher_replacement_test.py
+python3 Tests/work_backup_prune.py
 python3 Tests/work_update_install.py
 python3 Tests/work_update_candidate_stage.py
 sh Tests/work_daily.sh

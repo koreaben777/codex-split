@@ -1,5 +1,7 @@
 """Exercise the entire update pipeline using fixtures, never production app/profile data."""
+import contextlib
 import copy
+import io
 import importlib.util
 import json
 import os
@@ -221,7 +223,7 @@ class UpdateTests(unittest.TestCase):
         asar.write_bytes(asar.read_bytes().replace(b'CODEX_ELECTRON_USER_DATA_PATH', b'REMOVED'))
         self.assertEqual(module.isolation_markers(bundle.resolve())['Contents/Resources/app.asar']['missing'], ['CODEX_ELECTRON_USER_DATA_PATH'])
 
-    def automatic(self, deploy=None, idle_failures=0, consent_age=0, pipeline_run=None, preflight=None, alert=None):
+    def automatic(self, deploy=None, idle_failures=0, consent_age=0, pipeline_run=None, preflight=None, alert=None, **options):
         alerts, sleeps, calls = [], [], []
         idle_state = {'remaining': idle_failures}
         def idle():
@@ -236,7 +238,7 @@ class UpdateTests(unittest.TestCase):
         def run_pipeline(base, run):
             return module.pipeline(base, run, self.inspector, lambda *_: True, probe=PASSING)
         state = module.automatic(self.base, self.run, 1000.0, now=lambda: 1000.0 + consent_age, pipeline_run=pipeline_run or run_pipeline,
-                                 installer=installer, sleep=sleeps.append, alert=alert or alerts.append, checkout=self.base)
+                                 installer=installer, sleep=sleeps.append, alert=alert or alerts.append, checkout=self.base, **options)
         return state, alerts, sleeps, calls
 
     def test_automatic_response_installs_after_launcher_closes(self):
@@ -249,10 +251,39 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(review['reviewID'], state['reviewID'])
         self.assertTrue(all(item['result'] == 'automatic' for item in review['items'].values()))
         self.assertIn('사람이 검토하지 않음', review['items']['release-evidence']['evidence'])
+        self.assertIn('별도 GUI 동의', review['items']['trial-consent']['evidence'])
         self.assertIn('교체했습니다', alerts[-1])
         self.assertEqual(json.loads((self.run / 'RESULT.json').read_text())['phase'], 'installed')
         self.assertTrue(state['pinSync'].startswith('skipped'))  # the fixture checkout is not a git repository
         self.assertNotIn(state['reviewID'], (self.base / 'Sources/AppTrial.swift').read_text())
+
+    def test_opted_in_open_happens_once_only_after_install_is_recorded(self):
+        requests = []
+        def request_open(installer, installed, review_id, consented_at, now):
+            self.assertEqual(json.loads((self.run / 'RESULT.json').read_text())['phase'], 'installed')
+            requests.append((installed['receipt'], review_id, consented_at))
+        state, alerts, _, calls = self.automatic(auto_open=True, request_open=request_open)
+        self.assertEqual(state['phase'], 'installed')
+        self.assertEqual(state['autoOpen'], 'requested')
+        self.assertEqual(requests, [('/receipt/RESULT.json', state['reviewID'], 1000.0)])
+        self.assertEqual(len(calls), 1)
+        self.assertIn('조건부 자동 실행', calls[0][1]['items']['trial-consent']['evidence'])
+        self.assertEqual(json.loads((self.run / 'RESULT.json').read_text())['autoOpen'], 'requested')
+
+    def test_open_failure_does_not_reclassify_verified_install(self):
+        def refused(*_): raise RuntimeError('synthetic open failure')
+        state, alerts, _, calls = self.automatic(auto_open=True, request_open=refused)
+        self.assertEqual((state['phase'], state['autoOpen']), ('installed', 'failed'))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads((self.run / 'RESULT.json').read_text())['phase'], 'installed')
+        self.assertTrue(any('런처' in message and '직접' in message for message in alerts))
+
+    def test_automatic_open_is_not_attempted_after_preflight_failure(self):
+        requests = []
+        def refused(): raise RuntimeError('synthetic pending work')
+        state, _, _, calls = self.automatic(preflight=refused, auto_open=True, request_open=lambda *_: requests.append(True))
+        self.assertEqual(state['phase'], 'blocked-preflight')
+        self.assertEqual((requests, calls), ([], []))
 
     def test_current_code_with_installed_pins_reaches_main_automatic_path(self):
         deployed = Path(self.temp.name) / 'deployed'
@@ -275,13 +306,50 @@ class UpdateTests(unittest.TestCase):
         mask = os.umask(0o077)
         try:
             with patch.object(module, 'BASE', self.base), patch.object(module, 'deployed_source', return_value=deployed), \
-                 patch.object(module, 'automatic', side_effect=automatic), patch.object(module, 'show_progress'), \
+                 patch.object(module, 'automatic', side_effect=automatic), patch.object(module, 'show_progress') as progress, \
                  patch.object(module.sys, 'argv', ['update-work.py', '--auto', '--consented-at', '1000']):
                 self.assertEqual(module.main(), 0)
         finally:
             os.umask(mask)
         self.assertEqual(len(reached), 1)
+        self.assertEqual(progress.call_args.args[1], deployed)
         self.assertEqual(trial.read_bytes(), original)
+
+    def test_main_propagates_open_consent_without_claiming_profile_is_unchanged(self):
+        self.base = self.base.resolve()
+        (self.base / '.build').mkdir()
+        calls = []
+        def automatic(source, run, consented_at, auto_open=False):
+            calls.append((consented_at, auto_open))
+            return {'phase': 'installed', 'autoOpen': 'requested'}
+        output = io.StringIO()
+        mask = os.umask(0o077)
+        try:
+            with patch.object(module, 'BASE', self.base), patch.object(module, 'deployed_source', return_value=self.base), \
+                 patch.object(module, 'prepare_source', return_value=self.base), patch.object(module, 'automatic', side_effect=automatic), \
+                 patch.object(module, 'show_progress'), patch.object(module.sys, 'argv', ['update-work.py', '--auto', '--auto-open', '--consented-at', '1000']), \
+                 contextlib.redirect_stdout(output):
+                self.assertEqual(module.main(), 0)
+        finally:
+            os.umask(mask)
+        self.assertEqual(calls, [(1000.0, True)])
+        self.assertIn('자동 열기 요청', output.getvalue())
+        self.assertNotIn('프로필·승인 기록은 보존됩니다', output.getvalue())
+
+    def test_legacy_automatic_request_never_calls_the_open_handler(self):
+        def forbidden(*_): self.fail('legacy request did not authorize opening')
+        state, _, _, _ = self.automatic(request_open=forbidden)
+        self.assertEqual(state['phase'], 'installed')
+        self.assertNotIn('autoOpen', state)
+
+    def test_progress_uses_the_deployed_candidate_viewer_when_available(self):
+        deployed = Path(self.temp.name) / 'deployed'
+        viewer = deployed / '.build/codex-split-update-progress'
+        viewer.parent.mkdir(parents=True)
+        viewer.write_text('synthetic viewer')
+        with patch.object(module.subprocess, 'Popen') as popen:
+            module.show_progress(self.run, deployed)
+        self.assertEqual(popen.call_args.args[0], [str(viewer), str(self.run)])
 
     def test_notifications_cannot_abort_or_reclassify_installation(self):
         def unavailable(_): raise subprocess.TimeoutExpired('synthetic notification', 30)
@@ -378,6 +446,9 @@ class UpdateTests(unittest.TestCase):
         # Once the checkout carries the deployed pins, it is the source again.
         (runs / ('b' * 32) / 'candidate/Sources/AppTrial.swift').write_text((self.base / 'Sources/AppTrial.swift').read_text())
         self.assertEqual(module.deployed_source(self.base, runs, installed), self.base)
+        deployed = module.deployed_source(self.base, runs, installed, prefer_deployed=True)
+        self.assertEqual(deployed, runs / ('b' * 32) / 'candidate')
+        self.assertEqual(module.prepare_source(self.base, deployed, self.run), self.base)
         installed.write_bytes(b'unknown')
         self.assertEqual(module.deployed_source(self.base, runs, installed), self.base)
 

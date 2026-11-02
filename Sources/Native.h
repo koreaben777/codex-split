@@ -1,5 +1,6 @@
 int cs_rename_exclusive(int directory, const char *source, const char *destination);
 int cs_boot_session(char *buffer, int capacity);
+int cs_process_arguments(int pid, void *buffer, int capacity);
 int cs_run(const char *executable, char *const argv[], char *const envp[], const char *cwd);
 int cs_answer(char *buffer, int capacity);
 /* Exact-PID metadata and passive kernel exit observation; never send signals. */

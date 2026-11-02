@@ -261,9 +261,11 @@ def notify(message):
 
 
 
-def show_progress(run):
-    # Read-only window over this run (RESULT.json, checks.log); closing it never affects the run. Best effort.
-    viewer = BASE / '.build/codex-split-update-progress'
+def show_progress(run, deployed=None):
+    # Prefer the viewer built with the installed launcher; closing it never affects the run.
+    viewer = (deployed or BASE) / '.build/codex-split-update-progress'
+    if not viewer.is_file():
+        viewer = BASE / '.build/codex-split-update-progress'
     if viewer.is_file():
         try:
             subprocess.Popen([str(viewer), str(run)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -272,7 +274,7 @@ def show_progress(run):
             pass  # The read-only progress window is optional.
 
 
-def automatic_review(state, report, isolation, consented_at, to_manifest_sha):
+def automatic_review(state, report, isolation, consented_at, to_manifest_sha, auto_open=False):
     observed = report['observed']
     identity = 'app {} / {} sha256 {}; cli {} / {} sha256 {}; app.asar sha256 {}; OpenAI 2DC432GLL2 strict 서명'.format(
         observed['app']['version'], observed['app']['build'], observed['app']['fingerprint'], observed['cli']['version'],
@@ -284,7 +286,9 @@ def automatic_review(state, report, isolation, consented_at, to_manifest_sha):
         'identity': identity + ' (후보 시험 전후 동일). 후보 전체 검사(scripts/check.sh) 통과.',
         'storage-auth-ipc': '정적 분리 표식 확인 - ' + markers + '. 실제 저장·인증 분리를 자동으로 증명하지 않음. 직전 허용과 동일한 폴더면 기존 수용 기록을 근거로 확인 방문 생략; 그 밖에는 사용자 확인 유지.',
         'preservation-recovery': '기존 교체 절차의 백업·영수증 보존, 새 구간 전환 전 --restore-backup 수동 복원. 자동 롤백 없음.',
-        'trial-consent': '자동 대응 동의 {}. 새 구간 시작은 별도 GUI 동의. 직전 허용과 동일한 업무 폴더면 확인 방문 없이 일상 사용 승계, 폴더 재연결 시 확인 방문 유지.'.format(consented_at),
+        'trial-consent': ('자동 대응 동의 {}. '.format(consented_at) +
+                          ('이번 교체의 새 구간과 조건부 자동 실행을 포함. ' if auto_open else '새 구간 시작은 별도 GUI 동의. ') +
+                          '직전 허용과 동일한 업무 폴더면 확인 방문 없이 일상 사용 승계, 폴더 재연결 시 확인 방문 유지.'),
     }
     return {'schemaVersion': 1, 'mode': 'automatic', 'reviewID': state['reviewID'], 'candidateManifestSHA256': to_manifest_sha,
             'items': {name: {'result': 'automatic', 'evidence': text} for name, text in items.items()}}
@@ -360,7 +364,7 @@ def pipeline(base, run, inspector=inspect, checks=run_checks, probe=isolation_ma
 INSTALLED_LAUNCHER = HOME / 'Applications/CodexSplit-work.app/Contents/MacOS/launcher'
 
 
-def deployed_source(base, runs, installed=INSTALLED_LAUNCHER):
+def deployed_source(base, runs, installed=INSTALLED_LAUNCHER, prefer_deployed=False):
     """Locate the installed pin history; prepare_source keeps code from the current checkout."""
     if not installed.is_file():
         return base
@@ -373,13 +377,13 @@ def deployed_source(base, runs, installed=INSTALLED_LAUNCHER):
     require(len(matches) <= 1, '설치 런처와 일치하는 후보가 여럿')
     if not matches:
         return base
-    return base if pin_block(base) == pin_block(matches[0]) else matches[0]
+    return base if not prefer_deployed and pin_block(base) == pin_block(matches[0]) else matches[0]
 
 
 
 def prepare_source(base, deployed, run):
     """Keep current code; transplant only the installed pin history into an isolated baseline."""
-    if deployed == base:
+    if deployed == base or pin_block(base) == pin_block(deployed):
         return base
     source = run / 'baseline'
     snapshot_source(base, source)
@@ -427,8 +431,56 @@ def load_installer(base):
     return module
 
 
-def automatic(base, run, consented_at, now=None, pipeline_run=pipeline, installer=None, sleep=None, alert=notify, checkout=BASE):
-    """Launcher-consented response: candidate, checks, then a backed-up replacement. Never a new segment."""
+def request_auto_open(installer, installed, review_id, consented_at, now, launch=None):
+    """Request the verified launcher once; only that launcher may consume the approval and open work."""
+    require(re.fullmatch(r'work-update-[0-9a-f]{32}', review_id or '') is not None, '자동 실행 검토 ID 불일치')
+    require(0 <= now() - consented_at < 1800, '자동 실행 동의 만료')
+    installer.launcher_idle()
+    receipt = Path(installed['receipt'])
+    replacement = installer.replacement
+    replacement.safe(receipt, private=True)
+    record = json.loads(receipt.read_bytes(), object_pairs_hook=installer.unique_object)
+    proof = replacement.verify_receipt(receipt, installer.DESTINATION, record['fromManifestSHA256'],
+                                       record['toManifestSHA256'], replacement.signed)
+    workspace = receipt.parent
+    require(installed['backup'] == proof['backup'], '자동 실행 백업 불일치')
+    review_path, binding_path = workspace / 'REVIEW.json', workspace / 'UPDATE.json'
+    replacement.safe(review_path, private=True)
+    replacement.safe(binding_path, private=True)
+    review_bytes, mode = installer.review(review_path, review_id, proof['toManifestSHA256'])
+    launcher_sha = proof['newManifest']['Contents/MacOS/launcher'][0]
+    binding = json.loads(binding_path.read_bytes(), object_pairs_hook=installer.unique_object)
+    require(mode == 'automatic' and type(binding.get('schemaVersion')) is int and binding == {
+        'schemaVersion': 1, 'reviewID': review_id, 'mode': 'automatic', 'launcherSHA256': launcher_sha,
+        'toManifestSHA256': proof['toManifestSHA256'], 'reviewSHA256': hashlib.sha256(review_bytes).hexdigest(),
+    }, '자동 실행 교체 기록 불일치')
+    issued_at = now()
+    require(0 <= issued_at - consented_at < 1800, '자동 실행 동의 만료')
+    # A permanent exclusive marker prevents issuing another approval for this replacement.
+    try:
+        marker_fd = os.open(workspace / 'AUTO-ISSUED', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        raise RuntimeError('이 교체의 자동 실행 동의는 이미 발급됨')
+    with os.fdopen(marker_fd, 'wb') as marker:
+        marker.write(b'1\n'); marker.flush(); os.fsync(marker.fileno())
+    nonce = uuid.uuid4().hex
+    approval = {'schemaVersion': 1, 'reviewID': review_id, 'receiptSHA256': digest(receipt),
+                'launcherSHA256': launcher_sha, 'consentedAt': consented_at, 'issuedAt': issued_at}
+    approval_path = workspace / ('AUTO-' + nonce + '.json')
+    fd = os.open(approval_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w') as stream:
+        json.dump(approval, stream); stream.write('\n'); stream.flush(); os.fsync(stream.fileno())
+    replacement.sync_directory(workspace)
+    installer.launcher_idle()
+    require(0 <= now() - issued_at < 120 and now() - consented_at < 1800, '자동 실행 동의 만료')
+    (launch or subprocess.run)(['/usr/bin/open', '-n', '-g', str(installer.DESTINATION), '--args', '--after-update', nonce],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               check=True, timeout=30)
+
+
+def automatic(base, run, consented_at, now=None, pipeline_run=pipeline, installer=None, sleep=None, alert=notify, checkout=BASE,
+              auto_open=False, request_open=None):
+    """Verify and replace; only the separately launched work UI may start a new segment."""
     import time
     deliver = alert
     def inform(message):
@@ -466,7 +518,7 @@ def automatic(base, run, consented_at, now=None, pipeline_run=pipeline, installe
         digest_of = lambda bundle: installer.replacement.manifest_digest(installer.replacement.manifest(bundle))
         to_sha = digest_of(candidate / '.build/CodexSplit-work-standalone.app')
         write_json(run / 'REVIEW.json', automatic_review(state, json.loads((run / 'final-inspection.json').read_text()),
-                                                         json.loads((run / 'isolation.json').read_text()), consented_at, to_sha))
+                                                         json.loads((run / 'isolation.json').read_text()), consented_at, to_sha, auto_open))
         for attempt in range(3):  # a launcher re-opened mid-install only delays the replacement
             wait_idle(installer.launcher_idle, sleep)
             try:
@@ -480,10 +532,9 @@ def automatic(base, run, consented_at, now=None, pipeline_run=pipeline, installe
             state['pinSync'] = sync_pins(checkout, candidate, state['reviewID'])
         except Exception as error:
             state['pinSync'] = 'skipped: ' + (str(error) if isinstance(error, RuntimeError) else type(error).__name__)
+        if auto_open:
+            state['autoOpen'] = 'pending'
         write_json(run / 'RESULT.json', state)
-        synced = state['pinSync'] in ('committed', 'already')
-        inform('업무 런처를 새 버전용으로 교체했습니다. ' + ('' if synced else '원본 폴더 고정값은 맞추지 못했습니다(RESULT.json pinSync). ')
-              + '런처를 열어 새 구간을 시작하세요.')
     except Exception as error:
         receipt = getattr(error, 'replacement_receipt', state.get('receipt'))
         state['phase'] = 'recovery-required' if receipt else 'blocked-install'
@@ -498,6 +549,20 @@ def automatic(base, run, consented_at, now=None, pipeline_run=pipeline, installe
             inform('업무 런처 교체 도중 복구가 필요합니다. 설치 상태를 추정하지 말고 영수증을 확인하세요: ' + receipt)
         else:
             inform('업무 런처 교체를 하지 않았습니다(' + state.get('errorMessage', state['errorType']) + '). 기존 런처와 업무 기록은 그대로입니다.')
+        return state
+    # Installation is already recorded; a failed open request cannot turn it into a failed replacement.
+    if auto_open:
+        try:
+            (request_open or request_auto_open)(installer, installed, state['reviewID'], consented_at, now or time.time)
+            state['autoOpen'] = 'requested'
+        except Exception as error:
+            state['autoOpen'] = 'failed'
+            state['autoOpenError'] = type(error).__name__
+        write_json(run / 'RESULT.json', state)
+    synced = state['pinSync'] in ('committed', 'already')
+    ending = ('업무 창 자동 열기를 요청했습니다. 조건을 확인한 뒤 열립니다.' if state.get('autoOpen') == 'requested'
+              else '업무 창을 확인한 뒤 필요하면 런처를 직접 열어 주세요.' if auto_open else '런처를 열어 새 구간을 시작하세요.')
+    inform('업무 런처를 새 버전용으로 교체했습니다. ' + ('' if synced else '원본 폴더 고정값은 맞추지 못했습니다(RESULT.json pinSync). ') + ending)
     return state
 
 
@@ -505,9 +570,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--auto', action='store_true', help='런처 동의로 시작: 후보 검증 후 백업 교체까지')
     parser.add_argument('--consented-at', type=float)
+    parser.add_argument('--auto-open', action='store_true', help='이번 자동 대응 완료 후 조건부 업무 창 열기 동의')
     parser.add_argument('--pin-installed', action='store_true', help='처음 설정 전에만: 설치된 공식 앱 버전을 이 소스에 고정')
     options = parser.parse_args()
     require(options.auto == (options.consented_at is not None), '--auto와 --consented-at은 함께 사용')
+    require(not options.auto_open or options.auto, '--auto-open은 --auto에만 사용')
     os.umask(0o077)
     if options.pin_installed:
         require(not options.auto, '--pin-installed는 단독으로 사용')
@@ -529,13 +596,16 @@ def main():
         run = runs / uuid.uuid4().hex
         run.mkdir(mode=0o700)
         print('자동 검사·후보 빌드 기록: ' + str(run), flush=True)
+        deployed = deployed_source(BASE, runs, prefer_deployed=True)
         if options.auto:
-            show_progress(run)
-        source = prepare_source(BASE, deployed_source(BASE, runs), run)
+            show_progress(run, deployed)
+        source = prepare_source(BASE, deployed, run)
         print('후보 원본 소스: ' + str(source), flush=True)
-        state = automatic(source, run, options.consented_at) if options.auto else pipeline(source, run)
+        state = (automatic(source, run, options.consented_at, auto_open=True) if options.auto_open else
+                 automatic(source, run, options.consented_at) if options.auto else pipeline(source, run))
         print('결과: ' + state['phase'])
-        print('운영 앱·프로필·승인 기록은 보존됩니다. RESULT.json을 확인하세요.')
+        print('자동 열기 요청 결과와 실제 업무 창 상태를 각각 확인하세요. RESULT.json을 확인하세요.' if options.auto_open
+              else '운영 앱·프로필·승인 기록은 보존됩니다. RESULT.json을 확인하세요.')
         return 0 if state['phase'] in ('unchanged', 'installed') else 2
     finally:
         os.close(fd)

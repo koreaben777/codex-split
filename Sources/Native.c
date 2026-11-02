@@ -63,6 +63,18 @@ int cs_boot_session(char *buffer, int capacity) {
     return 0;
 }
 
+int cs_process_arguments(int pid, void *buffer, int capacity) {
+    if (pid <= 0 || !buffer || capacity < (int)sizeof(int)) { errno = EINVAL; return -1; }
+    int limit = 0;
+    size_t limit_length = sizeof(limit);
+    int limit_mib[] = { CTL_KERN, KERN_ARGMAX };
+    if (sysctl(limit_mib, 2, &limit, &limit_length, NULL, 0) || limit <= 0 || limit > capacity) return -1;
+    int mib[] = { CTL_KERN, KERN_PROCARGS2, pid };
+    size_t length = (size_t)limit;
+    if (sysctl(mib, 3, buffer, &length, NULL, 0) || length > (size_t)capacity) return -1;
+    return (int)length;
+}
+
 int cs_observer_process(int pid, CSObservedProcess *report) {
     if (!report || pid <= 0) { errno = EINVAL; return -1; }
     memset(report, 0, sizeof(*report));

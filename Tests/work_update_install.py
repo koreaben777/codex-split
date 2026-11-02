@@ -1,5 +1,5 @@
 """Update deployment on fixture directories only: no installed launcher, official app or work profile."""
-import hashlib, importlib.util, json, os, stat, tempfile, unittest
+import hashlib, importlib.util, json, os, stat, subprocess, tempfile, unittest
 from unittest.mock import patch
 from pathlib import Path
 
@@ -19,7 +19,9 @@ def private(path, data):
 
 class InstallTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        test_root = SOURCE.parent.parent / '.test-data'
+        test_root.mkdir(mode=0o700, exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=test_root); self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name).resolve()
         self.base = root / 'repo'
         self.bundle = self.base / '.build/CodexSplit-work-standalone.app'
@@ -83,6 +85,67 @@ class InstallTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):  # a binding is written exactly once
             m.rebind(result['receipt'], self.base, self.review_path, destination=self.destination,
                      verify_signature=lambda p: None, base=self.base)
+
+    def automatic_receipt(self):
+        review_id = 'work-update-' + 'a' * 32
+        self.review(review_id=review_id, mode='automatic')
+        record = m.replacement.replace(self.bundle, self.destination, self.old, self.new, self.from_sha, self.to_sha,
+                                       lambda _: None, lambda: None, lambda: None)
+        workspace = Path(record['backup']).parent
+        m.bind(workspace, review_id, 'automatic', hashlib.sha256(b'new').hexdigest(), self.to_sha, self.review_path.read_bytes())
+        return {'receipt': str(workspace / 'RESULT.json'), 'backup': record['backup']}, review_id
+
+    def test_auto_open_request_binds_verified_receipt_once(self):
+        spec = importlib.util.spec_from_file_location('update_work', SOURCE.parent / 'update-work.py')
+        update = importlib.util.module_from_spec(spec); spec.loader.exec_module(update)
+        installed, review_id = self.automatic_receipt()
+        requests = []
+        with patch.object(m, 'DESTINATION', self.destination), patch.object(m, 'launcher_idle'), patch.object(m.replacement, 'signed'):
+            update.request_auto_open(m, installed, review_id, 1000.0, lambda: 1010.0,
+                                     launch=lambda args, **kw: requests.append(args))
+            with self.assertRaises(RuntimeError):
+                update.request_auto_open(m, installed, review_id, 1000.0, lambda: 1011.0,
+                                         launch=lambda args, **kw: requests.append(args))
+        self.assertEqual(len(requests), 1)
+        args = requests[0]
+        self.assertEqual(args[:4], ['/usr/bin/open', '-n', '-g', str(self.destination)])
+        self.assertEqual(args[4:6], ['--args', '--after-update'])
+        nonce = args[6]
+        workspace = Path(installed['receipt']).parent
+        token = workspace / ('AUTO-' + nonce + '.json')
+        self.assertEqual(stat.S_IMODE(token.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(token.read_text()), {'schemaVersion': 1, 'reviewID': review_id,
+            'receiptSHA256': hashlib.sha256(Path(installed['receipt']).read_bytes()).hexdigest(),
+            'launcherSHA256': hashlib.sha256(b'new').hexdigest(), 'consentedAt': 1000.0, 'issuedAt': 1010.0})
+        consumer = SOURCE.parent.parent / '.build/work-update-transition-check'
+        if not consumer.is_file():
+            build = consumer.parent
+            (build / 'module-cache').mkdir(parents=True, exist_ok=True)
+            subprocess.run(['xcrun', 'clang', '-Wall', '-Wextra', '-Werror', '-c', 'Sources/Native.c', '-o', '.build/Native.o'], cwd=SOURCE.parent.parent, check=True)
+            subprocess.run(['/bin/sh', 'Tests/work_update_transition.sh'], cwd=SOURCE.parent.parent, check=True)
+        command = [str(consumer), '--consume-auto-fixture', installed['receipt'], review_id,
+                   hashlib.sha256(b'new').hexdigest(), nonce, '1020']
+        accepted = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertFalse(token.exists())
+        self.assertTrue(Path(str(token) + '.used').is_file())
+        self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+
+    def test_auto_open_rejects_stale_consent_and_changed_installed_bundle(self):
+        spec = importlib.util.spec_from_file_location('update_work', SOURCE.parent / 'update-work.py')
+        update = importlib.util.module_from_spec(spec); spec.loader.exec_module(update)
+        installed, review_id = self.automatic_receipt()
+        requests = []
+        with patch.object(m, 'DESTINATION', self.destination), patch.object(m, 'launcher_idle'), patch.object(m.replacement, 'signed'):
+            with self.assertRaises(RuntimeError):
+                update.request_auto_open(m, installed, review_id, 1000.0, lambda: 2800.0,
+                                         launch=lambda args, **kw: requests.append(args))
+            (self.destination / 'Contents/MacOS/launcher').write_text('changed')
+            with self.assertRaises(RuntimeError):
+                update.request_auto_open(m, installed, review_id, 1000.0, lambda: 1010.0,
+                                         launch=lambda args, **kw: requests.append(args))
+        self.assertEqual(requests, [])
+        self.assertEqual(list(Path(installed['receipt']).parent.glob('AUTO-*.json')), [])
 
     def test_incomplete_review_blocks(self):
         for items in ({name: {'result': 'not-reviewed', 'evidence': 'x'} for name in ITEMS},
