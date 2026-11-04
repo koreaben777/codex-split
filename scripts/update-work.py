@@ -404,10 +404,19 @@ def sync_pins(checkout, candidate, review_id):
     block = deployed[deployed_start:deployed_end]
     if block == text[start:end]:
         return 'already'
-    require(deployed_history == [current] + history, '원본 폴더의 고정값이 배포 후보의 이전 버전과 다름')
+    # Fast-forward only: every pin the checkout knows must be the deployed history's oldest part,
+    # so skipped syncs catch up while a diverged checkout is never overwritten.
+    chain = [current] + history
+    require(len(chain) <= len(deployed_history) and deployed_history[-len(chain):] == chain,
+            '원본 폴더의 고정값이 배포 후보의 이전 버전과 다름')
     def git(*args, env=None):
         return subprocess.run(['/usr/bin/git', '-C', str(checkout)] + list(args), capture_output=True, text=True, timeout=60, env=env)
-    require(git('diff', '--quiet', 'HEAD', '--', 'Sources/AppTrial.swift').returncode == 0, '원본 폴더의 AppTrial.swift에 커밋되지 않은 변경 있음')
+    if git('diff', '--quiet', 'HEAD', '--', 'Sources/AppTrial.swift').returncode != 0:
+        # An uncommitted change confined to the managed block (an earlier sync left unrecorded) is
+        # superseded by this one; any other local edit to the file is left alone.
+        head = git('show', 'HEAD:Sources/AppTrial.swift')
+        outside = lambda t: t[:t.index(BEGIN)] + t[t.index(END):] if t.count(BEGIN) == 1 and t.count(END) == 1 else None
+        require(head.returncode == 0 and outside(head.stdout) == outside(text), '원본 폴더의 AppTrial.swift에 커밋되지 않은 변경 있음')
     author = git('log', '-1', '--format=%an%n%ae').stdout.split('\n')
     require(len(author) >= 2 and author[0] and author[1], '원본 폴더 커밋 작성자 확인 불가')
     trial.write_text(text[:start] + block + text[end:])
@@ -415,8 +424,10 @@ def sync_pins(checkout, candidate, review_id):
     env = dict(os.environ, TZ='UTC', GIT_AUTHOR_NAME=author[0], GIT_AUTHOR_EMAIL=author[1],
                GIT_COMMITTER_NAME=author[0], GIT_COMMITTER_EMAIL=author[1])
     message = 'Pin {} ({}) after automatic update {}'.format(version.group(1), version.group(2), review_id)
-    committed = git('commit', '--only', '-q', '-m', message, '--', 'Sources/AppTrial.swift', env=env).returncode == 0
-    return 'committed' if committed else 'written-uncommitted'
+    if git('commit', '--only', '-q', '-m', message, '--', 'Sources/AppTrial.swift', env=env).returncode != 0:
+        trial.write_text(text)  # a written but unrecorded block would block every later sync
+        raise RuntimeError('원본 폴더 고정값 커밋 실패')
+    return 'committed'
 
 
 def pin_block(root):

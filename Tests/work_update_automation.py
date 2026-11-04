@@ -410,9 +410,24 @@ class UpdateTests(unittest.TestCase):
         moved = Path(self.temp.name) / 'moved'
         shutil.copytree(candidate, moved)
         module.stage_pins(moved, dict(self.observation, observed=dict(self.observation['observed'], app=dict(self.observation['observed']['app'], build='9999'))), 'work-update-' + 'b' * 32)
+        older = Path(self.temp.name) / 'older'
+        shutil.copytree(self.base / 'Sources', older / 'Sources')  # checkout at the first edge, before it moves on
         git('reset', '-q', '--hard', 'HEAD~1')
-        with self.assertRaisesRegex(RuntimeError, '이전 버전과 다름'):  # a candidate two edges ahead never overwrites the checkout
+        self.assertEqual(module.sync_pins(self.base, moved, 'work-update-' + 'b' * 32), 'committed')  # skipped syncs catch up
+        self.assertEqual(module.pin_block(self.base), module.pin_block(moved))
+        with self.assertRaisesRegex(RuntimeError, '이전 버전과 다름'):  # an older candidate never overwrites the checkout
+            module.sync_pins(self.base, older, review)
+        git('reset', '-q', '--hard', 'HEAD~1')
+        trial.write_text(trial.read_text().replace(module.pin_block(self.base), module.pin_block(older)))  # an earlier sync left unrecorded
+        hook = self.base / '.git/hooks/pre-commit'
+        hook.write_text('#!/bin/sh\nexit 1\n'); hook.chmod(0o755)
+        before = trial.read_text()
+        with self.assertRaisesRegex(RuntimeError, '커밋 실패'):
             module.sync_pins(self.base, moved, 'work-update-' + 'b' * 32)
+        self.assertEqual(trial.read_text(), before)  # a failed commit leaves no newer unrecorded block
+        hook.unlink()
+        self.assertEqual(module.sync_pins(self.base, moved, 'work-update-' + 'b' * 32), 'committed')  # block-only leftover is superseded
+        self.assertEqual(git('status', '--porcelain', '--', 'Sources/AppTrial.swift'), '')
 
     def test_automatic_response_keeps_old_launcher_on_install_failure(self):
         def refused(*_): raise RuntimeError('미해결 업무 실행 존재')
