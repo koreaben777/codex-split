@@ -467,6 +467,27 @@ class UpdateTests(unittest.TestCase):
         installed.write_bytes(b'unknown')
         self.assertEqual(module.deployed_source(self.base, runs, installed), self.base)
 
+    def test_candidate_source_leaves_out_uncommitted_code(self):
+        git = lambda *args: subprocess.run(['/usr/bin/git', '-C', str(self.base), '-c', 'user.name=t', '-c', 'user.email=t@example.invalid'] + list(args),
+                                           capture_output=True, text=True, check=True).stdout
+        git('init', '-q'); git('add', '-A'); git('commit', '-qm', 'base')
+        committed = (self.base / 'Sources/WorkSetup.swift').read_text()
+        (self.base / 'Sources/WorkSetup.swift').write_text('half-finished work\n')
+        (self.base / 'Tests/new_test.py').write_text('untracked\n')
+        pinned = MANAGED.replace('appBuild: "1"', 'appBuild: "7"')  # e.g. update-work.py --pin-installed, not yet committed
+        (self.base / 'Sources/AppTrial.swift').write_text(pinned)
+        (self.base / 'Assets/WorkIcon').write_bytes(b'local icon')
+        source = module.prepare_source(self.base, self.base, self.run)
+        self.assertEqual(source, self.run / 'baseline')
+        self.assertEqual((source / 'Sources/WorkSetup.swift').read_text(), committed)
+        self.assertFalse((source / 'Tests/new_test.py').exists())
+        self.assertEqual(module.pin_block(source), module.pin_block(self.base))  # the managed pins still follow the checkout
+        self.assertEqual((source / 'Assets/WorkIcon').read_bytes(), b'local icon')
+        self.assertFalse((source / '.profiles').exists())
+        record = json.loads((self.run / 'source.json').read_text())
+        self.assertEqual(record['commit'], git('rev-parse', 'HEAD').strip())
+        self.assertEqual(record['excluded'], ['Sources/AppTrial.swift', 'Sources/WorkSetup.swift', 'Tests/new_test.py'])
+
     def test_automatic_loads_installer_from_operational_checkout(self):
         loaded = []
         original = module.load_installer

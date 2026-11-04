@@ -9,6 +9,7 @@ import argparse
 import fcntl
 import hashlib
 import importlib.util
+import io
 import signal
 import stat
 import json
@@ -18,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import uuid
 
 BASE = Path(__file__).resolve().parent.parent
@@ -102,12 +104,31 @@ def validate_candidate(report, version_edge=True):
             '리소스 단독 변경은 별도 구현 검토 필요')
 
 
-def snapshot_source(base, destination):
+def snapshot_source(base, destination, commit=None):
     destination.mkdir(mode=0o700)
     manifest = {}
+    directories = ('Sources', 'Tests', 'scripts', 'Assets')
+    if commit:
+        # Code comes from the commit only, so uncommitted work never reaches the launcher.
+        directories = ('Assets',)
+        archive = subprocess.run(['/usr/bin/git', '-C', str(base), 'archive', '--format=tar', commit],
+                                 capture_output=True, timeout=120)
+        require(archive.returncode == 0, '커밋된 소스 읽기 실패')
+        with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
+            for member in tar.getmembers():
+                relative = Path(member.name)
+                if relative.parts[0] not in ('Sources', 'Tests', 'scripts'):
+                    continue
+                require(not relative.is_absolute() and '..' not in relative.parts and (member.isdir() or member.isfile()),
+                        '커밋된 소스 형식 불일치(symlink 포함)')
+                if member.isfile():
+                    data = tar.extractfile(member).read()
+                    (destination / relative).parent.mkdir(parents=True, exist_ok=True)
+                    (destination / relative).write_bytes(data)
+                    manifest[str(relative)] = hashlib.sha256(data).hexdigest()
     # Explicit allowlist: no Git metadata, operational data, credentials or caches.
     # Assets holds only the optional local launcher icon, carried so a replacement keeps it.
-    for directory in ('Sources', 'Tests', 'scripts', 'Assets'):
+    for directory in directories:
         root = base / directory
         if directory == 'Assets' and not root.exists():
             continue
@@ -365,7 +386,7 @@ INSTALLED_LAUNCHER = HOME / 'Applications/CodexSplit-work.app/Contents/MacOS/lau
 
 
 def deployed_source(base, runs, installed=INSTALLED_LAUNCHER, prefer_deployed=False):
-    """Locate the installed pin history; prepare_source keeps code from the current checkout."""
+    """Locate the installed pin history; prepare_source keeps the checkout's committed code."""
     if not installed.is_file():
         return base
     launcher = digest(installed)
@@ -381,12 +402,27 @@ def deployed_source(base, runs, installed=INSTALLED_LAUNCHER, prefer_deployed=Fa
 
 
 
+def committed_source(base):
+    """HEAD of the checkout and the local changes it leaves out; (None, []) when base is not its own Git checkout."""
+    def git(*args):
+        return subprocess.run(['/usr/bin/git', '-C', str(base)] + list(args), capture_output=True, text=True, timeout=60)
+    top = git('rev-parse', '--show-toplevel')
+    if top.returncode != 0 or Path(top.stdout.strip()).resolve() != base.resolve():
+        return None, []
+    commit = git('rev-parse', '--verify', 'HEAD^{commit}')
+    status = git('status', '--porcelain', '--untracked-files=all', '--', 'Sources', 'Tests', 'scripts')
+    require(commit.returncode == 0 and status.returncode == 0, '원본 폴더 커밋 상태 확인 불가')
+    return commit.stdout.strip(), sorted(line[3:] for line in status.stdout.splitlines())
+
+
 def prepare_source(base, deployed, run):
-    """Keep current code; transplant only the installed pin history into an isolated baseline."""
-    if deployed == base or pin_block(base) == pin_block(deployed):
+    """Stage committed code only; the managed pins come from the installed candidate (or the checkout)."""
+    commit, excluded = committed_source(base)
+    write_json(run / 'source.json', {'schemaVersion': 1, 'commit': commit, 'excluded': excluded})
+    if commit is None and (deployed == base or pin_block(base) == pin_block(deployed)):
         return base
     source = run / 'baseline'
-    snapshot_source(base, source)
+    snapshot_source(base, source, commit)
     trial = source / 'Sources/AppTrial.swift'
     text, start, end, _, _ = read_pins(trial)
     trial.write_text(text[:start] + pin_block(deployed) + text[end:])
