@@ -14,18 +14,23 @@ swift_check() { # name, test entry, extra sources...
 python3 Tests/harness_ownership_test.py
 python3 Tests/install_work.py
 xcrun clang -Wall -Wextra -Werror -c Sources/Native.c -o .build/Native.o
+# Independent compiles run in parallel; every check below still runs alone, in the same order, after all builds finish.
+build_pids=""
+for suite in app-opening app-approval app-runtime app-trial work-adoption; do
+    swift_check "$suite-check" "Tests/$suite/main.swift" & build_pids="$build_pids $!"
+done
+swift_check check Tests/main.swift & build_pids="$build_pids $!"
+swift_check readiness-check Tests/readiness/main.swift & build_pids="$build_pids $!"
+xcrun swiftc -module-cache-path "$PWD/.build/module-cache" Tests/FakeCLI.swift -o .build/fake-cli & build_pids="$build_pids $!"
+for pid in $build_pids; do wait "$pid"; done
 xcrun clang -Wall -Wextra -Werror Tests/NativeObserver.c .build/Native.o -o .build/native-observer-check
 .build/native-observer-check "$PWD/.test-data/native-observer-$$.marker"
 xcrun clang -Wall -Wextra -Werror Tests/NativePreparation.c .build/Native.o -o .build/native-preparation-check
 .build/native-preparation-check
 for suite in app-opening app-approval app-runtime app-trial work-adoption; do
-    swift_check "$suite-check" "Tests/$suite/main.swift"
     ".build/$suite-check"
 done
 python3 Tests/terminal_eof.py
-xcrun swiftc -module-cache-path "$PWD/.build/module-cache" Tests/FakeCLI.swift -o .build/fake-cli
-swift_check check Tests/main.swift
-swift_check readiness-check Tests/readiness/main.swift
 .build/readiness-check
 xcrun clang -Wall -Wextra -Werror Tests/NativeSignalRace.c -o .build/native-signal-race
 python3 Tests/terminal.py
