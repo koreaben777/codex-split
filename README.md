@@ -70,6 +70,8 @@ sh scripts/install.sh
 
 설치 중 `Sources/AppTrial.swift`의 버전·해시 고정값이 바뀔 수 있습니다. **소스 폴더를 이동·삭제하지 마세요.** 중단 후 재개와 수동 설치는 [설치 안내](docs/INSTALL.md)를 따르세요.
 
+업데이트 뒤에도 같은 실행 아이콘을 쓰려면 `sh scripts/build-work-entry.sh`와 `python3 scripts/install-work-entry.py`로 고정 아이콘을 한 번 설치한 뒤 `~/Applications/CodexSplit-start.app`의 바로가기(별칭)를 바탕화면에 만듭니다. Dock 고정은 권장하지 않습니다. 고정 아이콘은 서명과 경로를 확인한 현재 업무 런처를 열며, 실제 프로필·업데이트 검사는 기존 런처가 수행합니다. 고정 아이콘과 업무 런처는 각각 보관됩니다.
+
 ## 업데이트
 
 공식 앱 업데이트와 CodexSplit 소스 업데이트는 별개입니다. `git pull`만으로 설치된 런처가 바뀌지는 않습니다.
@@ -95,6 +97,7 @@ sh scripts/install.sh
 | `profiles/work/cwd` | 업무 프로필에 함께 생성되는 작업 폴더 |
 | `profiles/work/control` | 설정·사용자 확인·실행·종료 기록 및 이전 구간 보존본 |
 | `~/Applications/CodexSplit-work.app` | 로컬에서 빌드한 업무 런처 |
+| `~/Applications/CodexSplit-start.app` | 선택적으로 설치하는 고정 실행 아이콘 |
 | `~/Applications/.CodexSplit-work-replacement-*` | 교체 영수증과 이전 런처 백업 |
 | `<소스 폴더>/.build/work-updates` | 업데이트 후보 소스·빌드·검사 기록 |
 
@@ -106,7 +109,7 @@ sh scripts/install.sh
 
 기존 CodexSplit 형식의 업무 프로필을 옮기는 기능은 [기존 프로필 옮기기](docs/INSTALL.md#기존-프로필-옮기기)를 참고하세요. 임의의 개인 앱 데이터 가져오기 기능은 아닙니다.
 
-사용을 중지하려면 업무 창에서 Cmd-Q하고 런처가 종료된 것을 확인한 뒤 Dock에서 런처를 제거하면 됩니다. 앱을 제거해도 업무 프로필은 남습니다. 데이터 삭제·재설치를 자동으로 처리하는 제거 도구는 없으며, 프로필과 교체 기록은 복구 필요성을 확인한 뒤 별도로 관리해야 합니다.
+사용을 중지하려면 업무 창에서 Cmd-Q하고 런처가 종료된 것을 확인한 뒤 바탕화면 바로가기를 지우면 됩니다. 앱을 제거해도 업무 프로필은 남습니다. 데이터 삭제·재설치를 자동으로 처리하는 제거 도구는 없으며, 프로필과 교체 기록은 복구 필요성을 확인한 뒤 별도로 관리해야 합니다.
 
 ## 개발 및 기여
 

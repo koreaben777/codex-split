@@ -44,3 +44,7 @@ python3 Tests/work_update_candidate_stage.py
 sh Tests/work_daily.sh
 sh Tests/gui_dispatch.sh
 sh scripts/build-work-daily.sh
+python3 Tests/work_entry.py
+python3 Tests/work_entry_install.py
+python3 Tests/work_entry_build.py
+sh scripts/build-work-entry.sh

@@ -48,7 +48,9 @@ git clone https://github.com/koreaben777/codex-split.git && cd codex-split && sh
 
 ## 설치 후 처음 실행
 
-Finder의 **이동 → 폴더로 이동**에서 `~/Applications`를 열고 `CodexSplit-work.app`을 실행합니다. 자주 쓸 경우 Dock에 추가할 수 있습니다.
+Finder의 **이동 → 폴더로 이동**에서 `~/Applications`를 열고 `CodexSplit-work.app`을 실행합니다.
+
+자주 쓸 경우 업데이트로 교체되지 않는 고정 실행 아이콘을 사용합니다. 소스 폴더에서 `sh scripts/build-work-entry.sh`와 `python3 scripts/install-work-entry.py`를 실행하고, Finder에서 `~/Applications/CodexSplit-start.app`의 바로가기(별칭)를 바탕화면에 만듭니다. 업무 런처나 고정 아이콘을 Dock에 고정하는 방식은 권장하지 않습니다. 이 고정 아이콘은 설치된 업무 런처의 경로와 서명을 확인해 실행 요청을 전달하며, 업무 프로필을 직접 열거나 기존 검사를 생략하지 않습니다. 같은 경로에 파일이 있으면 덮어쓰지 않습니다.
 
 처음에는 런처의 안내에 따라 수용 시험을 **두 번** 진행합니다. 각 시험에서 메뉴 막대의 **업무 확인** 메뉴로 업무 계정·개인 앱 무변화·프로젝트 연결 상태를 확인하고 정상 종료 준비를 선택한 뒤, 해당 업무 창에서 Cmd-Q 합니다. 두 번 성공하면 일상 사용 허용에 동의합니다.
 
@@ -123,6 +125,6 @@ python3 scripts/install-work-update-approved.py --install-new --retire-existing
 
 ## 사용 중지·제거
 
-업무 창에서 Cmd-Q하고 런처가 종료된 것을 확인한 뒤 Dock에서 제거할 수 있습니다. `~/Applications/CodexSplit-work.app`을 제거해도 프로필은 삭제되지 않습니다.
+업무 창에서 Cmd-Q하고 런처가 종료된 것을 확인한 뒤 바탕화면 바로가기를 지울 수 있습니다. `~/Applications/CodexSplit-work.app`을 제거해도 프로필은 삭제되지 않습니다.
 
 `~/Library/Application Support/CodexSplit/`에는 인증·대화와 실행 기록이, `~/Applications/.CodexSplit-work-replacement-*`에는 이전 런처와 교체 영수증이 남을 수 있습니다. `.build/work-updates`에도 후보와 검사 기록이 있습니다. 계속 사용하거나 복구할 가능성이 있으면 이 자료와 소스 폴더를 보관하세요. 전체 삭제·인증 해제·공식 앱 제거를 대신 수행하는 명령은 제공하지 않습니다.
