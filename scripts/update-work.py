@@ -22,7 +22,9 @@ import sys
 import tarfile
 import uuid
 
-BASE = Path(__file__).resolve().parent.parent
+CODE = Path(__file__).resolve().parent.parent
+# The launcher runs these scripts from a copy of the checkout's HEAD; the checkout keeps the records.
+BASE = Path(os.environ.get('CODEXSPLIT_CHECKOUT') or CODE).resolve()
 HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)  # account database, not $HOME
 WORK_ROOT = HOME / 'Library/Application Support/CodexSplit/profiles/work'
 
@@ -222,7 +224,7 @@ def pin_installed(base, inspector=None, probe=None, work_root=WORK_ROOT):
 def run_checks(source, log):
     # Reuse the test supervisor: timeout/interruption never force-kills a client
     # which may still own a synthetic server. Keep ownership until it exits.
-    spec = importlib.util.spec_from_file_location('update_harness', BASE / 'Tests/harness_ownership.py')
+    spec = importlib.util.spec_from_file_location('update_harness', CODE / 'Tests/harness_ownership.py')
     harness = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(harness)
     interruption = harness.Interruption()
@@ -536,8 +538,8 @@ def automatic(base, run, consented_at, now=None, pipeline_run=pipeline, installe
         except (OSError, subprocess.SubprocessError):
             pass  # An optional notification must never abort or reclassify the run.
     require(0 <= (now or time.time)() - consented_at < 120, '자동 대응 동의 만료')
-    # The installer always comes from the operational checkout: candidates live in its .build/work-updates.
-    installer, sleep = installer or load_installer(BASE), sleep or time.sleep
+    # The installer is the one beside this script (the same HEAD copy); its records stay in the checkout's .build/work-updates.
+    installer, sleep = installer or load_installer(CODE), sleep or time.sleep
     inform('업무 런처 업데이트 대응을 시작했습니다. 사전 확인 후 후보 빌드와 전체 검사를 진행합니다.')
     state = {'schemaVersion': 1, 'phase': 'preflight', 'liveTransitionPerformed': False,
              'profileModified': False, 'launchPermitted': False}

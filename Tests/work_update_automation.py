@@ -488,7 +488,7 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(record['commit'], git('rev-parse', 'HEAD').strip())
         self.assertEqual(record['excluded'], ['Sources/AppTrial.swift', 'Sources/WorkSetup.swift', 'Tests/new_test.py'])
 
-    def test_automatic_loads_installer_from_operational_checkout(self):
+    def test_automatic_loads_installer_beside_this_script(self):
         loaded = []
         original = module.load_installer
         module.load_installer = lambda base: loaded.append(base) or (_ for _ in ()).throw(RuntimeError('stop'))
@@ -497,7 +497,7 @@ class UpdateTests(unittest.TestCase):
                 module.automatic(self.base / 'elsewhere', self.run, 1000.0, now=lambda: 1000.0, alert=lambda _: None)
         finally:
             module.load_installer = original
-        self.assertEqual(loaded, [module.BASE])
+        self.assertEqual(loaded, [module.CODE])
 
     def test_pin_installed_only_before_first_setup(self):
         profile = Path(self.temp.name) / 'profiles/work'

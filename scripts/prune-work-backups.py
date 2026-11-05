@@ -3,7 +3,9 @@
 from pathlib import Path
 import argparse, ctypes, fcntl, hashlib, importlib.util, json, math, os, pwd, re, shutil, stat, time
 
-BASE = Path(__file__).resolve().parent.parent
+CODE = Path(__file__).resolve().parent.parent
+# The launcher runs these scripts from a copy of the checkout's HEAD; the checkout keeps the records.
+BASE = Path(os.environ.get('CODEXSPLIT_CHECKOUT') or CODE).resolve()
 HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 
 
@@ -13,7 +15,7 @@ def load(name, path):
     return module
 
 
-installer = load('install_work_update', BASE / 'scripts/install-work-update-approved.py')
+installer = load('install_work_update', CODE / 'scripts/install-work-update-approved.py')
 replacement = installer.replacement
 require = replacement.require
 

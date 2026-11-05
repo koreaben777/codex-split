@@ -13,7 +13,9 @@
 from pathlib import Path
 import fcntl, hashlib, importlib.util, json, os, pwd, re, shutil, subprocess, sys, uuid
 
-BASE = Path(__file__).resolve().parent.parent
+CODE = Path(__file__).resolve().parent.parent
+# The launcher runs these scripts from a copy of the checkout's HEAD; the checkout keeps the records.
+BASE = Path(os.environ.get('CODEXSPLIT_CHECKOUT') or CODE).resolve()
 HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)  # account database, not $HOME
 DESTINATION = HOME / 'Applications/CodexSplit-work.app'
 CONTROL = HOME / 'Library/Application Support/CodexSplit/profiles/work/control'
@@ -29,7 +31,7 @@ def load(name, path):
     return module
 
 
-replacement = load('launcher_replacement', BASE / 'scripts/launcher_replacement.py')
+replacement = load('launcher_replacement', CODE / 'scripts/launcher_replacement.py')
 require, digest = replacement.require, replacement.digest
 
 

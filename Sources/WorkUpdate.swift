@@ -99,17 +99,40 @@ enum WorkUpdateAutomation {
     }
     private static func run(_ script: String, arguments: [String]) throws {
         guard let sourceRoot = WorkUpdateGuide.sourceRoot else { throw Failure.capabilityUnknown }
+        let process = configured("/usr/bin/python3", [try committedScripts(sourceRoot) + "/scripts/" + script] + arguments, sourceRoot)
+        process.environment?["CODEXSPLIT_CHECKOUT"] = sourceRoot  // records stay in the checkout
+        try process.run()
+    }
+    // The updater runs from a private copy of the checkout's HEAD, so uncommitted edits to it never run.
+    // A checkout without Git metadata keeps running its own files.
+    // shortcut: the copy (~200 KB in TMPDIR) is left for the OS to purge; the detached script may still need it.
+    static func committedScripts(_ sourceRoot: String) throws -> String {
+        guard FileManager.default.fileExists(atPath: sourceRoot + "/.git") else { return sourceRoot }
+        var template = Array((NSTemporaryDirectory() + "codexsplit-update-XXXXXX").utf8CString)
+        guard let made = template.withUnsafeMutableBufferPointer({ mkdtemp($0.baseAddress!) }) else { throw Failure.capabilityUnknown }
+        let copy = String(cString: made), archive = copy + "/head.tar"
+        for (tool, arguments) in [("/usr/bin/git", ["-C", sourceRoot, "archive", "--format=tar", "-o", archive, "HEAD", "scripts", "Tests/harness_ownership.py"]),
+                                  ("/usr/bin/tar", ["-x", "-f", archive, "-C", copy])] {
+            let process = configured(tool, arguments, sourceRoot)
+            try process.run()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { throw Failure.capabilityUnknown }
+        }
+        guard FileManager.default.isReadableFile(atPath: copy + "/scripts/update-work.py") else { throw Failure.capabilityUnknown }
+        return copy
+    }
+    private static func configured(_ tool: String, _ arguments: [String], _ directory: String) -> Process {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = [sourceRoot + "/scripts/" + script] + arguments
-        process.currentDirectoryURL = URL(fileURLWithPath: sourceRoot)
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
+        process.currentDirectoryURL = URL(fileURLWithPath: directory)
         var environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
         for key in ["HOME", "USER", "LOGNAME", "LANG", "TMPDIR"] { environment[key] = ProcessInfo.processInfo.environment[key] }
         process.environment = environment
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
-        try process.run()
+        return process
     }
 }
 
