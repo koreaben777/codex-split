@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Exercise a fixed entry point with ad-hoc signed fake apps only."""
-import hashlib, importlib.util, json, os, plistlib, shutil, subprocess, tempfile, time, unittest, uuid
+import hashlib, importlib.util, json, os, plistlib, shutil, signal, subprocess, tempfile, time, unittest, uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,10 +61,21 @@ int main(void) { @autoreleasepool { NSApplication *a = [NSApplication sharedAppl
         self.assertTrue(self.marker.exists(), 'synthetic application did not open')
         return json.loads(self.marker.read_text())
 
+    def stop(self, pid):
+        # The synthetic app quits itself after 1.5 s; end it now instead of sleeping past that.
+        try: os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError: return
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try: os.kill(pid, 0)
+            except ProcessLookupError: return
+            time.sleep(0.05)
+        self.fail('synthetic application did not exit')
+
     def test_latest_target_after_backed_up_replacement(self):
         self.assertEqual(self.open().returncode, 0)
         first = self.version(); self.assertEqual((first['version'], first['bundle']), ('1', str(self.destination)))
-        self.marker.unlink(); time.sleep(1.7)
+        self.marker.unlink(); self.stop(first['pid'])
         spec = importlib.util.spec_from_file_location('replacement', ROOT / 'scripts/launcher_replacement.py')
         m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
         old, new = m.manifest(self.destination), m.manifest(self.candidate)
@@ -72,7 +83,7 @@ int main(void) { @autoreleasepool { NSApplication *a = [NSApplication sharedAppl
         m.replace(self.candidate, self.destination, old, new, m.manifest_digest(old), m.manifest_digest(new), verify, lambda: None, lambda: None)
         self.assertEqual(self.open().returncode, 0)
         second = self.version(); self.assertEqual((second['version'], second['bundle']), ('2', str(self.destination)))
-        time.sleep(1.7)
+        self.stop(second['pid'])
 
     def test_repeat_open_reuses_the_same_running_fake_launcher(self):
         self.assertEqual(self.open().returncode, 0)
@@ -80,7 +91,7 @@ int main(void) { @autoreleasepool { NSApplication *a = [NSApplication sharedAppl
         self.assertEqual(self.open().returncode, 0)
         time.sleep(0.2)
         self.assertEqual(self.version()['pid'], first['pid'])
-        time.sleep(1.6)
+        self.stop(first['pid'])
 
     def test_entry_application_dispatches_to_synthetic_launcher(self):
         source = (ROOT / 'Sources/work-entry/main.swift').read_text()
@@ -96,7 +107,7 @@ int main(void) { @autoreleasepool { NSApplication *a = [NSApplication sharedAppl
         result = subprocess.run([str(entry)], capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
         first = self.version(); self.assertEqual((first['version'], first['bundle']), ('1', str(self.destination)))
-        time.sleep(1.7)
+        self.stop(first['pid'])
         self.marker.unlink()
         spec = importlib.util.spec_from_file_location('replacement', ROOT / 'scripts/launcher_replacement.py')
         m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
@@ -107,7 +118,7 @@ int main(void) { @autoreleasepool { NSApplication *a = [NSApplication sharedAppl
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
         second = self.version(); self.assertEqual((second['version'], second['bundle']), ('2', str(self.destination)))
         self.assertEqual(hashlib.sha256(entry.read_bytes()).hexdigest(), original_entry)
-        time.sleep(1.7)
+        self.stop(second['pid'])
 
     def test_wrong_identifier_symlink_and_tampering_fail_closed(self):
         self.assertNotEqual(self.open(identifier='local.codexsplit.other').returncode, 0)
